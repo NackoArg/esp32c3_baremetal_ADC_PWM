@@ -122,11 +122,18 @@
 #error "LEDC_TIMER_DIVIDER fuera de rango para el campo de 18 bits"
 #endif
 
+/* ===================== RAMPA: VARIABLES GLOBALES (NUEVO) ===================== */
+static uint32_t servo_duty_gbl = SERVO_MAX_DUTY;  // duty actual del servo
+#define SERVO_STEP_DUTY  1U                       // pendiente"h": tamaño del salto de la rampa
+
 /* ===================== PROTOTIPOS ===================== */
 static void gpio_init(void);
 static void ledc_init(void);
 static void ledc_set_duty(uint32_t duty);
 static void short_delay(void);
+
+/* NUEVO: rampa del servo según pir_state */
+static void servo_update_with_ramp(uint32_t pir_state);
 
 /* UART helpers */
 static void uart_init(void);
@@ -198,6 +205,10 @@ static void ledc_init(void) {
     ch0_conf1 |= LEDC_DUTY_START_LSCH0;   // Usar DUTY_REG
     REG32(LEDC_LSCH0_CONF1_REG) = ch0_conf1;
 
+    /* Rampa: arranco con duty máximo (servo "cerrado") (NUEVO) */
+    servo_duty_gbl = SERVO_MAX_DUTY;
+    ledc_set_duty(servo_duty_gbl);
+
     /* Conectar LEDC LS canal 0 a GPIO3 vía matriz de señales */
     uint32_t func3 = REG32(GPIO_FUNC3_OUT_SEL_CFG_REG);
     func3 &= ~(GPIO_FUNC3_OEN_INV_SEL |
@@ -206,9 +217,6 @@ static void ledc_init(void) {
                GPIO_FUNC3_OUT_SEL_M);
     func3 |= (LEDC_LS_SIG_OUT0_IDX << GPIO_FUNC3_OUT_SEL_S) & GPIO_FUNC3_OUT_SEL_M;
     REG32(GPIO_FUNC3_OUT_SEL_CFG_REG) = func3;
-
-    /* Posición inicial del servo -> sin movimiento detectado (por ejemplo, 180°) */
-    ledc_set_duty(SERVO_MAX_DUTY);
 }
 
 /* ===================== SET DUTY SERVO ===================== */
@@ -220,6 +228,39 @@ static void ledc_set_duty(uint32_t duty) {
     REG32(LEDC_LSCH0_DUTY_REG) = duty << LEDC_DUTY_SHIFT;
     REG32(LEDC_LSCH0_CONF1_REG) |= LEDC_DUTY_START_LSCH0;
     REG32(LEDC_LSCH0_CONF0_REG) |= LEDC_PARA_UP_LSCH0;
+}
+
+/* ===================== RAMPA DEL SERVO (NUEVO) ===================== */
+/* Mueve servo_duty_gbl hacia SERVO_MIN_DUTY o SERVO_MAX_DUTY en pasos de SERVO_STEP_DUTY */
+static void servo_update_with_ramp(uint32_t pir_state) {
+    uint32_t target;
+
+    /* 1) Definimos el duty objetivo según el PIR */
+    if (pir_state) {
+        /* PIR = 1 -> queremos ir hacia la posición "0°" (pulso corto) */
+        target = SERVO_MIN_DUTY;
+    } else {
+        /* PIR = 0 -> queremos ir hacia la posición "180°" (pulso más largo) */
+        target = SERVO_MAX_DUTY;
+    }
+
+    /* 2) Movemos el duty global de a saltos de SERVO_STEP_DUTY hacia el target */
+    if (servo_duty_gbl < target) {
+        servo_duty_gbl += SERVO_STEP_DUTY;
+        if (servo_duty_gbl > target) {
+            servo_duty_gbl = target;  // saturación hacia arriba
+        }
+    } else if (servo_duty_gbl > target) {
+        servo_duty_gbl -= SERVO_STEP_DUTY;
+        if (servo_duty_gbl < target) {
+            servo_duty_gbl = target;  // saturación hacia abajo
+        }
+    } else {
+        /* servo_duty_gbl == target -> ya estamos en la posición deseada */
+    }
+
+    /* 3) Aplicamos el nuevo duty al hardware LEDC */
+    ledc_set_duty(servo_duty_gbl);
 }
 
 /* ===================== DELAY SENCILLO ===================== */
@@ -306,15 +347,8 @@ int main(void) {
 
         prev_pir_state = pir_state;
 
-        /* Control del servo:
-         *  - Si hay movimiento (pir_state=1): posición "0°" (pulso corto)
-         *  - Si NO hay movimiento (pir_state=0): posición "180°" (pulso más largo)
-         */
-        if (pir_state) {
-            ledc_set_duty(SERVO_MIN_DUTY);  // ~0°
-        } else {
-            ledc_set_duty(SERVO_MAX_DUTY);  // ~180°
-        }
+        /* Control del servo AHORA CON RAMPA: no salta directo, va de a h = SERVO_STEP_DUTY */
+        servo_update_with_ramp(pir_state);
 
         short_delay();
     }
