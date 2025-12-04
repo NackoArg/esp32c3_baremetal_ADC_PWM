@@ -1,3 +1,4 @@
+
 #include <stdint.h>
 #include "WDT_FEED.h"
 
@@ -78,7 +79,7 @@
 
 /* ===================== UART0 ===================== */
 /* Usamos la configuración por defecto del ROM (115200 baudios, TX en GPIO21).
- * Solo necesitamos FIFO y STATUS para escribir / leer caracteres.
+ * Solo necesitamos FIFO y STATUS para escribir caracteres.
  */
 #define UART_FIFO_REG           (DR_REG_UART_BASE + 0x0000) // FIFO TX/RX
 #define UART_STATUS_REG         (DR_REG_UART_BASE + 0x001C) // Estado UART
@@ -87,11 +88,6 @@
 #define UART_TXFIFO_CNT_S       16
 #define UART_TXFIFO_CNT_V       0x7FU
 #define UART_TXFIFO_CNT_M       (UART_TXFIFO_CNT_V << UART_TXFIFO_CNT_S)
-
-/* Campo RXFIFO_CNT (bytes válidos en FIFO de RX) */
-#define UART_RXFIFO_CNT_S       0
-#define UART_RXFIFO_CNT_V       0x3FFU
-#define UART_RXFIFO_CNT_M       (UART_RXFIFO_CNT_V << UART_RXFIFO_CNT_S)
 
 /* ===================== TIMG0:T0 (timer libre para medir intervalos) ===================== */
 /* Ojo: TIMG0_BASE viene de WDT_FEED.h */
@@ -105,8 +101,8 @@
 #define TIMG_T0_AUTORELOAD  BIT(29)
 #define TIMG_T0_DIVIDER_M   0x0000FFFFUL     // Campo divisor (usamos bits bajos)
 
-/* CAMBIO: que sea uint32_t, no ULL */
-#define TIMG_T0_TICK_HZ     1000000U         // 1 MHz -> 1 tick = 1 us (con divisor=80)
+/* Tick de 1 us (con divisor=80 y clock base = 80 MHz) */
+#define TIMG_T0_TICK_HZ     1000000U         // 1 MHz -> SERVO_RAMP_INTERVAL_US/TIMG_T0_TICK_HZ = Tiempo_c/lectura de rampa
 
 /* ===================== PINS Y MÁSCARAS ===================== */
 #define SERVO_GPIO      3U   // GPIO3 -> señal PWM servo
@@ -116,7 +112,8 @@
 #define PIR_MASK        BIT(PIR_GPIO)
 
 /* ===================== CONSTANTES VARIAS ===================== */
-#define LOOP_DELAY      5000U    // delay simple en el loop. 2do parametro para controlar la subida de rampa
+/* Intervalo de actualización de la rampa del servo (en microsegundos) */
+#define SERVO_RAMP_INTERVAL_US   100U  // cuanto varia la rampa en cada lectura segun el Duty Cycle, variamos el tiempo.
 
 /* =========== LEDC: parámetros para SERVO =========== */
 /* PWM ≈ 50 Hz, resolución 11 bits (0..2047) */
@@ -145,23 +142,19 @@
 
 /* ===================== RAMPA: VARIABLES GLOBALES ===================== */
 static uint32_t servo_duty_gbl = SERVO_MAX_DUTY;  // duty actual del servo
-#define SERVO_STEP_DUTY  5U                       // "h": tamaño del salto de la rampa 1er parametro para manejar la subida del servo
+#define SERVO_STEP_DUTY  16U                       // "h": tamaño del salto de la rampa
 
-/* ===================== INTERVALOS DE TIEMPO ENTRE DETECCIONES ===================== */
-/* CAMBIO: ahora son uint32_t, no uint64_t */
-static uint32_t last_event_ticks = 0U;  // última detección (ticks de 1 us)
-static uint32_t prev_event_ticks = 0U;  // detección anterior
+/* ===================== CONTROL RAMPA SERVO (TIEMPO) ===================== */
+static uint32_t servo_last_update_ticks = 0U;
 
 /* ===================== PROTOTIPOS ===================== */
 static void gpio_init(void);
 static void ledc_init(void);
 static void ledc_set_duty(uint32_t duty);
 static void servo_update_with_ramp(uint32_t pir_state);
-static void short_delay(void);
 
 /* TIMG helpers */
 static void timg0_timer_init(void);
-/* CAMBIO: ahora devuelve uint32_t */
 static uint32_t timg0_get_time_ticks(void);
 
 /* UART helpers */
@@ -169,11 +162,10 @@ static void uart_init(void);
 static void uart_write_char(char c);
 static void uart_write_str(const char *s);
 static void uart_write_uint32(uint32_t value);
-static int  uart_read_char_nonblocking(char *out);
-static void uart_print_menu(void);
 
 /* ===================== GPIO INIT ===================== */
-static void gpio_init(void) {
+static void gpio_init(void)
+{
     uint32_t reg;
 
     /* SERVO en GPIO3: salida controlada por LEDC (sin pulls, función GPIO) */
@@ -195,7 +187,8 @@ static void gpio_init(void) {
 }
 
 /* ===================== LEDC INIT (PWM SERVO) ===================== */
-static void ledc_init(void) {
+static void ledc_init(void)
+{
     /* Activar clock/reset de LEDC */
     REG32(SYSTEM_PERIP_CLK_EN0_REG) |= SYSTEM_LEDC_CLK_EN;
     REG32(SYSTEM_PERIP_RST_EN0_REG) |= SYSTEM_LEDC_RST;
@@ -251,7 +244,8 @@ static void ledc_init(void) {
 }
 
 /* ===================== SET DUTY SERVO ===================== */
-static void ledc_set_duty(uint32_t duty) {
+static void ledc_set_duty(uint32_t duty)
+{
     if (duty > LEDC_DUTY_MAX) {
         duty = LEDC_DUTY_MAX;
     }
@@ -262,7 +256,8 @@ static void ledc_set_duty(uint32_t duty) {
 }
 
 /* ===================== RAMPA DEL SERVO ===================== */
-static void servo_update_with_ramp(uint32_t pir_state) {
+static void servo_update_with_ramp(uint32_t pir_state)
+{
     uint32_t target;
 
     if (pir_state) {
@@ -290,15 +285,9 @@ static void servo_update_with_ramp(uint32_t pir_state) {
     ledc_set_duty(servo_duty_gbl);
 }
 
-/* ===================== DELAY SENCILLO ===================== */
-static void short_delay(void) {
-    for (volatile uint32_t i = 0; i < LOOP_DELAY; ++i) {
-        __asm__ volatile("nop");
-    }
-}
-
 /* ===================== TIMG0:T0 INIT + LECTURA ===================== */
-static void timg0_timer_init(void) {
+static void timg0_timer_init(void)
+{
     /* Configuramos T0 como contador ascendente libre, tick de 1 us aprox
      * Asumimos clock base = 80 MHz -> divisor = 80 => 1 MHz.
      */
@@ -308,7 +297,7 @@ static void timg0_timer_init(void) {
     reg |= (80U & TIMG_T0_DIVIDER_M);           // Divisor = 80
 
     reg |= TIMG_T0_INCREASE;                    // Contador ascendente
-    reg |= TIMG_T0_AUTORELOAD;                  // Auto-reload (aunque no usemos alarma)
+    reg |= TIMG_T0_AUTORELOAD;                  // Auto-reload
 
     REG32(TIMG_T0CONFIG_REG) = reg;
 
@@ -320,24 +309,27 @@ static void timg0_timer_init(void) {
     REG32(TIMG_T0CONFIG_REG) |= TIMG_T0_EN;
 }
 
-/* CAMBIO: ahora devolvemos solo la parte baja (uint32_t) */
-static uint32_t timg0_get_time_ticks(void) {
+/* Ticks de 1 us, 0..4294967295 us (~4294 s) */
+static uint32_t timg0_get_time_ticks(void)
+{
     /* Latch de los registros LO/HI (aunque luego usemos solo LO) */
     REG32(TIMG_T0UPDATE_REG) = 1U;
 
     uint32_t lo = REG32(TIMG_T0LO_REG);
-    return lo;   // ticks de 1 us, 0..4294967295 us (~4294 s)
+    return lo;
 }
 
-/* ===================== UART: INIT + PRINT + READ ===================== */
-static void uart_init(void) {
+/* ===================== UART: INIT + PRINT ===================== */
+static void uart_init(void)
+{
     /* Confiamos en la configuración del ROM:
      *  - UART0 a 115200 baudios
      *  - TX/RX ya conectados al USB-serial del DevKit
      */
 }
 
-static void uart_write_char(char c) {
+static void uart_write_char(char c)
+{
     /* Esperar hasta que el FIFO de TX tenga espacio */
     while (1) {
         uint32_t status   = REG32(UART_STATUS_REG);
@@ -350,13 +342,15 @@ static void uart_write_char(char c) {
     REG32(UART_FIFO_REG) = (uint32_t)c;
 }
 
-static void uart_write_str(const char *s) {
+static void uart_write_str(const char *s)
+{
     while (*s != '\0') {
         uart_write_char(*s++);
     }
 }
 
-static void uart_write_uint32(uint32_t value) {
+static void uart_write_uint32(uint32_t value)
+{
     char buf[10];
     int  idx = 0;
 
@@ -376,29 +370,9 @@ static void uart_write_uint32(uint32_t value) {
     }
 }
 
-/* Lectura NO bloqueante: devuelve 1 si leyó un char, 0 si no había datos */
-static int uart_read_char_nonblocking(char *out) {
-    uint32_t status   = REG32(UART_STATUS_REG);
-    uint32_t rx_count = (status >> UART_RXFIFO_CNT_S) & UART_RXFIFO_CNT_V;
-
-    if (rx_count == 0U) {
-        return 0;   // no hay datos
-    }
-
-    uint32_t fifo_val = REG32(UART_FIFO_REG);
-    *out = (char)(fifo_val & 0xFFU);
-    return 1;
-}
-
-/* ===================== MENÚ POR UART ===================== */
-static void uart_print_menu(void) {
-    uart_write_str("\r\nBienvenido al Sistema Operativo!\r\n");
-    uart_write_str("¿Desea consultar el sistema de apertura? (y/n)\r\n");
-    uart_write_str("> ");
-}
-
 /* ===================== MAIN ===================== */
-int main(void) {
+int main(void)
+{
     /* Deshabilitar watchdogs (como siempre) */
     disable_timg_wdt(TIMG0_BASE);
     disable_timg_wdt(TIMG1_BASE);
@@ -409,7 +383,8 @@ int main(void) {
     uart_init();
     timg0_timer_init();
 
-    uart_print_menu();
+    /* Inicializamos el instante de última actualización de rampa */
+    servo_last_update_ticks = timg0_get_time_ticks();
 
     uint32_t motion_count   = 0U;
     uint32_t prev_pir_state = 0U;
@@ -422,48 +397,28 @@ int main(void) {
         if ((pir_state == 1U) && (prev_pir_state == 0U)) {
             motion_count++;
 
-            /* Guardar tiempos para poder medir intervalo entre las últimas dos detecciones */
-            uint32_t now_ticks = timg0_get_time_ticks();
-            prev_event_ticks   = last_event_ticks;
-            last_event_ticks   = now_ticks;
+            /* Imprimir el contador: 1, 2, 3, ... cada uno en una línea */
+            uart_write_uint32(motion_count);
+            uart_write_str("\r\n");
         }
 
         prev_pir_state = pir_state;
 
-        /* Control del servo con rampa */
-        servo_update_with_ramp(pir_state);
+        /* --- CONTROL DEL SERVO CON RAMPA, TEMPORIZADO POR TIMG0 --- */
+        {
+            uint32_t now_ticks_ramp = timg0_get_time_ticks();
+            uint32_t delta_ramp     = now_ticks_ramp - servo_last_update_ticks; // unsigned: OK con rollover
 
-        /* --- MENÚ UART: leer comando del usuario si hay --- */
-        char c;
-        if (uart_read_char_nonblocking(&c)) {
-            if (c == '\r' || c == '\n') {
-                /* Ignoramos Enter */
-            } else if (c == 'y' || c == 'Y') {
-                /* Caso "y": mostrar conteo global de aperturas */
-                uart_write_str("\r\nLa puerta se abrió ");
-                uart_write_uint32(motion_count);
-                uart_write_str(" veces\r\n");
-                uart_print_menu();
-            } else {
-                /* Cualquier otra cosa (incluye 'n'): mostrar tiempo entre últimas dos detecciones */
-                uart_write_str("\r\n");
-
-                if ((last_event_ticks == 0U) || (prev_event_ticks == 0U)) {
-                    uart_write_str("No hay suficientes detecciones para calcular el tiempo.\r\n");
-                } else {
-                    uint32_t delta_ticks = last_event_ticks - prev_event_ticks; // ticks de 1 us
-                    uint32_t segundos    = delta_ticks / TIMG_T0_TICK_HZ;      // 32 bits, OK
-
-                    uart_write_str("El tiempo entre la ultima deteccion y la anterior fue de ");
-                    uart_write_uint32(segundos);
-                    uart_write_str(" segundos\r\n");
-                }
-
-                uart_print_menu();
+            if (delta_ramp >= SERVO_RAMP_INTERVAL_US) {
+                /* Solo actualizamos la rampa si pasó el intervalo deseado */
+                servo_update_with_ramp(pir_state);
+                servo_last_update_ticks = now_ticks_ramp;
             }
         }
 
-        short_delay();
+        /* No hay delay bloqueante: el loop corre libre.
+         * - El servo se mueve "a pedacitos" cada SERVO_RAMP_INTERVAL_US
+         * - El UART solo escribe cuando hay un nuevo flanco del PIR
+         */
     }
 }
-
