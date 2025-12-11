@@ -15,22 +15,22 @@ LOAD build/startup.o
 LOAD build/main.o
                 0x3fce0000                        PROVIDE (_stack_top = (ORIGIN (DRAM) + LENGTH (DRAM)))
 
-.text           0x42000000      0x594
+.text           0x42000000      0x63c
                 0x42000000                        _stext = .
  *(.init)
  .init          0x42000000       0x5e build/startup.o
                 0x42000000                _start
  *(.text .text.*)
  .text          0x4200005e        0x0 build/startup.o
- .text          0x4200005e      0x108 build/main.o
- .text.startup  0x42000166      0x42c build/main.o
-                0x42000166                main
+ .text          0x4200005e      0x12e build/main.o
+ .text.startup  0x4200018c      0x4ae build/main.o
+                0x4200018c                main
  *(.gnu.linkonce.t.*)
-                0x42000594                        . = ALIGN (0x4)
- *fill*         0x42000592        0x2 
-                0x42000594                        _etext = .
+                0x4200063c                        . = ALIGN (0x4)
+ *fill*         0x4200063a        0x2 
+                0x4200063c                        _etext = .
 
-.rodata         0x3c000000       0x18 load address 0x42000594
+.rodata         0x3c000000       0x18 load address 0x4200063c
                 0x3c000000                        . = ALIGN (0x4)
                 0x3c000000                        _srodata = .
  *(.rodata .rodata.*)
@@ -40,10 +40,10 @@ LOAD build/main.o
                 0x3c000018                        . = ALIGN (0x4)
                 0x3c000018                        _erodata = .
 
-.rela.dyn       0x3c000018        0x0 load address 0x420005ac
+.rela.dyn       0x3c000018        0x0 load address 0x42000654
  .rela.init     0x3c000018        0x0 build/startup.o
 
-.data           0x3fc80000        0x4 load address 0x420005ac
+.data           0x3fc80000        0x4 load address 0x42000654
                 0x3fc80000                        . = ALIGN (0x4)
                 0x3fc80000                        _sdata = .
  *(.data .data.*)
@@ -53,9 +53,9 @@ LOAD build/main.o
  .sdata         0x3fc80000        0x4 build/main.o
                 0x3fc80004                        . = ALIGN (0x4)
                 0x3fc80004                        _edata = .
-                0x420005ac                        PROVIDE (_sidata = LOADADDR (.data))
+                0x42000654                        PROVIDE (_sidata = LOADADDR (.data))
 
-.bss            0x3fc80004       0x5c load address 0x420005b0
+.bss            0x3fc80004       0x5c load address 0x42000658
                 0x3fc80008                        . = ALIGN (0x8)
  *fill*         0x3fc80004        0x4 
                 0x3fc80008                        _sbss = .
@@ -63,10 +63,10 @@ LOAD build/main.o
  .bss           0x3fc80008        0x0 build/startup.o
  .bss           0x3fc80008        0x0 build/main.o
  *(.sbss .sbss.*)
- .sbss          0x3fc80008        0xc build/main.o
+ .sbss          0x3fc80008       0x14 build/main.o
  *(COMMON)
                 0x3fc80020                        . = ALIGN (0x10)
- *fill*         0x3fc80014        0xc 
+ *fill*         0x3fc8001c        0x4 
                 0x3fc80060                        . = (. + 0x40)
  *fill*         0x3fc80020       0x40 
                 0x3fc80060                        _ebss = .

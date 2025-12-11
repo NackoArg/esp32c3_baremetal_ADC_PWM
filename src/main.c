@@ -1,11 +1,7 @@
-#ifndef INC_COMMON_DEFINES_H
-#define INC_COMMON_DEFINES_H
-
+/* ===================== LIBRERIAS ===================== */
 #include <stdint.h>
 #include <stdbool.h>
 #include "WDT_FEED.h"
-
-#endif
 
 /* ===================== MACROS BÁSICAS ===================== */
 #define BIT(n)              (1U << (n))                    // Máscara de un bit
@@ -105,7 +101,7 @@
 #define TIMG_T0_AUTORELOAD  BIT(29)
 #define TIMG_T0_DIVIDER_M   0x0000FFFFUL
 
-/* Tick teórico de 1 us (en tu práctica se comporta como ~1 ms aprox) */
+/* Tick teórico de 1 us (en tu práctica ≈ 1 ms) */
 #define TIMG_T0_TICK_HZ     1000000U
 
 /* ===================== PINS Y MÁSCARAS ===================== */
@@ -116,11 +112,14 @@
 #define PIR_MASK        BIT(PIR_GPIO)
 
 /* ===================== CONSTANTES VARIAS ===================== */
-/* Intervalo de actualización de la rampa (en ticks del timer) */
-#define SERVO_RAMP_INTERVAL_US   100U   // ~100 ms con tu configuración
+/* Intervalo de actualización de la rampa del servo */
+#define SERVO_RAMP_INTERVAL_US   100U   // ~100 ms aprox
 
 /* Delay para re-mostrar el mensaje de consulta (~2 s) */
-#define MENU_REPROMPT_DELAY_US   2000U  // ~2 s reales si 1 tick ≈ 1 ms
+#define MENU_REPROMPT_DELAY_US   2000U  // ~2 s
+
+/* Delay de servo “abierto” (~2 s) */
+#define SERVO_OPEN_HOLD_US       2000U  // ~2 s permaneciendo en apertura máxima
 
 /* =========== LEDC: parámetros para SERVO =========== */
 #define LEDC_PWM_FREQ_HZ       50ULL
@@ -135,22 +134,32 @@
 #define LEDC_DUTY_MAX          ((1U << LEDC_TIMER_RES_BITS) - 1U)
 #define LEDC_DUTY_SHIFT        4U
 
-#define SERVO_MIN_DUTY   (((LEDC_DUTY_MAX + 1U) * 5U)  / 100U)
-#define SERVO_MAX_DUTY   (((LEDC_DUTY_MAX + 1U) * 10U) / 100U)
+#define SERVO_MIN_DUTY   (((LEDC_DUTY_MAX + 1U) * 5U)  / 100U)  // puerta abierta
+#define SERVO_MAX_DUTY   (((LEDC_DUTY_MAX + 1U) * 10U) / 100U)  // puerta cerrada
 
 #if ((LEDC_TIMER_DIVIDER_NUM / LEDC_TIMER_DIVIDER_DEN) == 0) || \
     ((LEDC_TIMER_DIVIDER_NUM / LEDC_TIMER_DIVIDER_DEN) > 0x3FFFFU)
 #error "LEDC_TIMER_DIVIDER fuera de rango para el campo de 18 bits"
 #endif
 
-/* ===================== RAMPA: VARIABLES GLOBALES ===================== */
-static uint32_t servo_duty_gbl = SERVO_MAX_DUTY;
-#define SERVO_STEP_DUTY  16U
+/* ===================== RAMPA / ESTADO SERVO ===================== */
+static uint32_t servo_duty_gbl = SERVO_MAX_DUTY;  // duty actual (arranca cerrado)
+#define SERVO_STEP_DUTY  14U                      // tamaño del salto de la rampa
 
 static uint32_t servo_last_update_ticks = 0U;
 
+/* ======= MÁQUINA DE ESTADOS DEL SERVO (PUERTA) ======= */
+typedef enum {
+    SERVO_STATE_CERRADO = 0U,        // En posición inicial (duty = SERVO_MAX_DUTY)
+    SERVO_STATE_ABRIENDO,            // Moviéndose hacia SERVO_MIN_DUTY
+    SERVO_STATE_ESPERA_ABIERTO,      // Quieto en apertura máxima, esperando 2 s
+    SERVO_STATE_CERRANDO             // Moviéndose de vuelta hacia SERVO_MAX_DUTY
+} servo_state_t;
+
+static servo_state_t servo_state_gbl = SERVO_STATE_CERRADO;
+static uint32_t      servo_open_hold_start_ticks = 0U;
+
 /* ===================== MENÚ: ESTADO ===================== */
-/* true = ya se pidió consulta (y), estamos esperando 2 s para volver a preguntar */
 static bool     menu_waiting_reprompt     = false;
 static uint32_t menu_reprompt_start_ticks = 0U;
 
@@ -158,7 +167,9 @@ static uint32_t menu_reprompt_start_ticks = 0U;
 static void gpio_init(void);
 static void ledc_init(void);
 static void ledc_set_duty(uint32_t duty);
-static void servo_update_with_ramp(uint32_t pir_state);
+
+/* Servo: máquina de estados (ahora recibe now_ticks) */
+static void servo_update_state(uint32_t now_ticks);
 
 static void timg0_timer_init(void);
 static uint32_t timg0_get_time_ticks(void);
@@ -232,7 +243,9 @@ static void ledc_init(void)
     ch0_conf1 |= LEDC_DUTY_START_LSCH0;
     REG32(LEDC_LSCH0_CONF1_REG) = ch0_conf1;
 
-    servo_duty_gbl = SERVO_MAX_DUTY;
+    /* Arrancamos con el servo cerrado (duty máximo) */
+    servo_duty_gbl   = SERVO_MAX_DUTY;
+    servo_state_gbl  = SERVO_STATE_CERRADO;
     ledc_set_duty(servo_duty_gbl);
 
     uint32_t func3 = REG32(GPIO_FUNC3_OUT_SEL_CFG_REG);
@@ -256,20 +269,79 @@ static void ledc_set_duty(uint32_t duty)
     REG32(LEDC_LSCH0_CONF0_REG) |= LEDC_PARA_UP_LSCH0;
 }
 
-/* ===================== RAMPA DEL SERVO ===================== */
-static void servo_update_with_ramp(uint32_t pir_state)
+/* ===================== MÁQUINA DE ESTADOS DEL SERVO ===================== */
+/*
+ * SERVO_STATE_CERRADO        : duty = SERVO_MAX_DUTY (reposo).
+ * SERVO_STATE_ABRIENDO       : disminuye duty hasta SERVO_MIN_DUTY.
+ * SERVO_STATE_ESPERA_ABIERTO : mantiene duty en SERVO_MIN_DUTY durante 2 s.
+ * SERVO_STATE_CERRANDO       : aumenta duty hasta SERVO_MAX_DUTY.
+ */
+static void servo_update_state(uint32_t now_ticks)
 {
-    uint32_t target = pir_state ? SERVO_MIN_DUTY : SERVO_MAX_DUTY;
+    switch (servo_state_gbl) {
+    case SERVO_STATE_CERRADO:
+        /* Aseguramos duty en la posición cerrada */
+        servo_duty_gbl = SERVO_MAX_DUTY;
+        ledc_set_duty(servo_duty_gbl);
+        break;
 
-    if (servo_duty_gbl < target) {
-        servo_duty_gbl += SERVO_STEP_DUTY;
-        if (servo_duty_gbl > target) servo_duty_gbl = target;
-    } else if (servo_duty_gbl > target) {
-        servo_duty_gbl -= SERVO_STEP_DUTY;
-        if (servo_duty_gbl < target) servo_duty_gbl = target;
+    case SERVO_STATE_ABRIENDO:
+        if (servo_duty_gbl > SERVO_MIN_DUTY) {
+            /* Nos movemos hacia la apertura máxima (duty más chico) */
+            if (servo_duty_gbl - SERVO_STEP_DUTY < SERVO_MIN_DUTY) {
+                servo_duty_gbl = SERVO_MIN_DUTY;
+            } else {
+                servo_duty_gbl -= SERVO_STEP_DUTY;
+            }
+            ledc_set_duty(servo_duty_gbl);
+        }
+
+        /* ¿Ya llegamos a la apertura máxima? */
+        if (servo_duty_gbl <= SERVO_MIN_DUTY) {
+            /* Pasamos a estado de espera en la posición abierta */
+            servo_state_gbl             = SERVO_STATE_ESPERA_ABIERTO;
+            servo_open_hold_start_ticks = now_ticks;
+        }
+        break;
+
+    case SERVO_STATE_ESPERA_ABIERTO: {
+        /* Mantenemos el duty en SERVO_MIN_DUTY por seguridad */
+        servo_duty_gbl = SERVO_MIN_DUTY;
+        ledc_set_duty(servo_duty_gbl);
+
+        /* Comprobamos si ya pasaron los 2 s */
+        uint32_t delta_hold = now_ticks - servo_open_hold_start_ticks;
+        if (delta_hold >= SERVO_OPEN_HOLD_US) {
+            /* Ahora sí, comenzar a cerrar */
+            servo_state_gbl = SERVO_STATE_CERRANDO;
+        }
+        break;
     }
 
-    ledc_set_duty(servo_duty_gbl);
+    case SERVO_STATE_CERRANDO:
+        if (servo_duty_gbl < SERVO_MAX_DUTY) {
+            /* Nos movemos de vuelta hacia la posición inicial (duty más grande) */
+            if (servo_duty_gbl + SERVO_STEP_DUTY > SERVO_MAX_DUTY) {
+                servo_duty_gbl = SERVO_MAX_DUTY;
+            } else {
+                servo_duty_gbl += SERVO_STEP_DUTY;
+            }
+            ledc_set_duty(servo_duty_gbl);
+        }
+
+        /* ¿Ya llegamos a la posición cerrada? */
+        if (servo_duty_gbl >= SERVO_MAX_DUTY) {
+            servo_state_gbl = SERVO_STATE_CERRADO;
+        }
+        break;
+
+    default:
+        /* Por seguridad, si algo raro pasa, volvemos a cerrado */
+        servo_state_gbl = SERVO_STATE_CERRADO;
+        servo_duty_gbl  = SERVO_MAX_DUTY;
+        ledc_set_duty(servo_duty_gbl);
+        break;
+    }
 }
 
 /* ===================== TIMG0 ===================== */
@@ -397,12 +469,20 @@ int main(void)
     while (1) {
         uint32_t now_ticks = timg0_get_time_ticks();
 
-        /* --- PIR: conteo de aperturas --- */
+        /* --- PIR: detección de flancos y conteo --- */
         uint32_t pir_state = (REG32(GPIO_IN_REG) & PIR_MASK) ? 1U : 0U;
+        bool pir_flanco_asc = ((pir_state == 1U) && (prev_pir_state == 0U));
 
-        if ((pir_state == 1U) && (prev_pir_state == 0U)) {
+        if (pir_flanco_asc) {
+            /* Siempre contamos la detección de movimiento */
             motion_count++;
+
+            /* Solo disparamos movimiento si el servo está en reposo (cerrado) */
+            if (servo_state_gbl == SERVO_STATE_CERRADO) {
+                servo_state_gbl = SERVO_STATE_ABRIENDO;  // iniciar ciclo abrir -> esperar -> cerrar
+            }
         }
+
         prev_pir_state = pir_state;
 
         /* --- MENÚ: leer comando del usuario (no bloqueante) --- */
@@ -431,7 +511,7 @@ int main(void)
                     menu_waiting_reprompt     = true;
                     menu_reprompt_start_ticks = now_ticks;
                 }
-                /* Cualquier otra tecla: la ignoramos, no cambiamos el estado del menú */
+                /* Cualquier otra tecla: la ignoramos */
             }
         }
 
@@ -444,14 +524,13 @@ int main(void)
             }
         }
 
-        /* --- SERVO: rampa temporizada con TIMG0 --- */
+        /* --- SERVO: rampa temporizada con TIMG0 (máquina de estados) --- */
         {
             uint32_t delta_ramp = now_ticks - servo_last_update_ticks;
             if (delta_ramp >= SERVO_RAMP_INTERVAL_US) {
-                servo_update_with_ramp(pir_state);
+                servo_update_state(now_ticks);
                 servo_last_update_ticks = now_ticks;
             }
         }
     }
 }
-
