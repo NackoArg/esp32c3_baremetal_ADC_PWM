@@ -398,6 +398,24 @@ int main(void)
             motion_count++;
 
             /* Imprimir el contador: 1, 2, 3, ... cada uno en una línea */
+            uart_write_char('c');
+            uart_write_char('i');
+            uart_write_char('c');
+            uart_write_char('l');
+            uart_write_char('o');
+            uart_write_char('s');
+            uart_write_str(" ");
+            uart_write_char('r');
+            uart_write_char('e');
+            uart_write_char('a');
+            uart_write_char('l');
+            uart_write_char('i');
+            uart_write_char('z');
+            uart_write_char('a');
+            uart_write_char('d');
+            uart_write_char('o');
+            uart_write_char('s');
+            uart_write_char(':');
             uart_write_uint32(motion_count);
             uart_write_str("\r\n");
         }
