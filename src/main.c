@@ -1,6 +1,11 @@
+#ifndef INC_COMMON_DEFINES_H
+#define INC_COMMON_DEFINES_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "WDT_FEED.h"
+
+#endif
 
 /* ===================== MACROS BÁSICAS ===================== */
 #define BIT(n)              (1U << (n))                    // Máscara de un bit
@@ -12,7 +17,7 @@
 #define DR_REG_IO_MUX_BASE      0x60009000UL  // IO_MUX
 #define DR_REG_SYSTEM_BASE      0x600C0000UL  // SYSTEM (clocks / resets)
 #define DR_REG_LEDC_BASE        0x60019000UL  // LEDC (PWM)
-/* TIMG0_BASE viene de WDT_FEED.h (ya lo usás en disable_timg_wdt) */
+/* TIMG0_BASE y TIMG1_BASE vienen de WDT_FEED.h */
 
 /* ===================== GPIO ===================== */
 #define GPIO_OUT_W1TS_REG    (DR_REG_GPIO_BASE + 0x0008)
@@ -78,9 +83,6 @@
 #define LEDC_LS_SIG_OUT0_IDX    45U  // Señal PWM LS canal 0
 
 /* ===================== UART0 ===================== */
-/* Usamos la configuración por defecto del ROM (115200 baudios, TX en GPIO21).
- * Solo necesitamos FIFO y STATUS para escribir caracteres.
- */
 #define UART_FIFO_REG           (DR_REG_UART_BASE + 0x0000) // FIFO TX/RX
 #define UART_STATUS_REG         (DR_REG_UART_BASE + 0x001C) // Estado UART
 
@@ -89,8 +91,12 @@
 #define UART_TXFIFO_CNT_V       0x7FU
 #define UART_TXFIFO_CNT_M       (UART_TXFIFO_CNT_V << UART_TXFIFO_CNT_S)
 
+/* Campo RXFIFO_CNT (bytes válidos en FIFO de RX) */
+#define UART_RXFIFO_CNT_S       0
+#define UART_RXFIFO_CNT_V       0x7FU
+#define UART_RXFIFO_CNT_M       (UART_RXFIFO_CNT_V << UART_RXFIFO_CNT_S)
+
 /* ===================== TIMG0:T0 (timer libre para medir intervalos) ===================== */
-/* Ojo: TIMG0_BASE viene de WDT_FEED.h */
 #define TIMG_T0CONFIG_REG   (TIMG0_BASE + 0x0000UL)
 #define TIMG_T0LO_REG       (TIMG0_BASE + 0x0004UL)
 #define TIMG_T0HI_REG       (TIMG0_BASE + 0x0008UL)
@@ -102,7 +108,7 @@
 #define TIMG_T0_DIVIDER_M   0x0000FFFFUL     // Campo divisor (usamos bits bajos)
 
 /* Tick de 1 us (con divisor=80 y clock base = 80 MHz) */
-#define TIMG_T0_TICK_HZ     1000000U         // 1 MHz -> SERVO_RAMP_INTERVAL_US/TIMG_T0_TICK_HZ = Tiempo_c/lectura de rampa
+#define TIMG_T0_TICK_HZ     1000000U         // 1 MHz -> ticks = microsegundos
 
 /* ===================== PINS Y MÁSCARAS ===================== */
 #define SERVO_GPIO      3U   // GPIO3 -> señal PWM servo
@@ -113,7 +119,10 @@
 
 /* ===================== CONSTANTES VARIAS ===================== */
 /* Intervalo de actualización de la rampa del servo (en microsegundos) */
-#define SERVO_RAMP_INTERVAL_US   100U  // cuanto varia la rampa en cada lectura segun el Duty Cycle, variamos el tiempo.
+#define SERVO_RAMP_INTERVAL_US   100U
+
+/* Intervalo para mostrar la pregunta del menú (2 s) */
+#define MENU_PROMPT_INTERVAL_US  2000000U
 
 /* =========== LEDC: parámetros para SERVO =========== */
 /* PWM ≈ 50 Hz, resolución 11 bits (0..2047) */
@@ -129,9 +138,7 @@
 #define LEDC_DUTY_MAX          ((1U << LEDC_TIMER_RES_BITS) - 1U)
 #define LEDC_DUTY_SHIFT        4U
 
-/* Rango típico servo: ~1 ms (0°) a ~2 ms (180°) en periodo 20 ms
- * ~5% a ~10% del periodo
- */
+/* Rango típico servo: ~1 ms (0°) a ~2 ms (180°) en periodo 20 ms (~5% a ~10%) */
 #define SERVO_MIN_DUTY   (((LEDC_DUTY_MAX + 1U) * 5U)  / 100U)  // ≈ 5% -> ~0°
 #define SERVO_MAX_DUTY   (((LEDC_DUTY_MAX + 1U) * 10U) / 100U)  // ≈ 10% -> ~180°
 
@@ -142,10 +149,13 @@
 
 /* ===================== RAMPA: VARIABLES GLOBALES ===================== */
 static uint32_t servo_duty_gbl = SERVO_MAX_DUTY;  // duty actual del servo
-#define SERVO_STEP_DUTY  16U                       // "h": tamaño del salto de la rampa
+#define SERVO_STEP_DUTY  16U                      // tamaño del salto de la rampa
 
 /* ===================== CONTROL RAMPA SERVO (TIEMPO) ===================== */
 static uint32_t servo_last_update_ticks = 0U;
+
+/* ===================== MENÚ (TIEMPO) ===================== */
+static uint32_t menu_last_prompt_ticks = 0U;
 
 /* ===================== PROTOTIPOS ===================== */
 static void gpio_init(void);
@@ -160,8 +170,8 @@ static uint32_t timg0_get_time_ticks(void);
 /* UART helpers */
 static void uart_init(void);
 static void uart_write_char(char c);
-static void uart_write_str(const char *s);
 static void uart_write_uint32(uint32_t value);
+static bool uart_read_char_nonblocking(char *out_char);
 
 /* ===================== GPIO INIT ===================== */
 static void gpio_init(void)
@@ -319,7 +329,7 @@ static uint32_t timg0_get_time_ticks(void)
     return lo;
 }
 
-/* ===================== UART: INIT + PRINT ===================== */
+/* ===================== UART: INIT + TX/RX ===================== */
 static void uart_init(void)
 {
     /* Confiamos en la configuración del ROM:
@@ -340,13 +350,6 @@ static void uart_write_char(char c)
     }
 
     REG32(UART_FIFO_REG) = (uint32_t)c;
-}
-
-static void uart_write_str(const char *s)
-{
-    while (*s != '\0') {
-        uart_write_char(*s++);
-    }
 }
 
 static void uart_write_uint32(uint32_t value)
@@ -370,10 +373,25 @@ static void uart_write_uint32(uint32_t value)
     }
 }
 
+/* Leer un carácter de RX sin bloquear. Devuelve true si había algo. */
+static bool uart_read_char_nonblocking(char *out_char)
+{
+    uint32_t status   = REG32(UART_STATUS_REG);
+    uint32_t rx_count = (status >> UART_RXFIFO_CNT_S) & UART_RXFIFO_CNT_V;
+
+    if (rx_count == 0U) {
+        return false;   // No hay datos en RX
+    }
+
+    uint32_t fifo_val = REG32(UART_FIFO_REG);
+    *out_char = (char)(fifo_val & 0xFFU);
+    return true;
+}
+
 /* ===================== MAIN ===================== */
 int main(void)
 {
-    /* Deshabilitar watchdogs (como siempre) */
+    /* Deshabilitar watchdogs */
     disable_timg_wdt(TIMG0_BASE);
     disable_timg_wdt(TIMG1_BASE);
     disable_rtc_wdts();
@@ -383,60 +401,122 @@ int main(void)
     uart_init();
     timg0_timer_init();
 
-    /* Inicializamos el instante de última actualización de rampa */
-    servo_last_update_ticks = timg0_get_time_ticks();
+    /* Inicializamos instantes de referencia para rampa y menú */
+    uint32_t now = timg0_get_time_ticks();
+    servo_last_update_ticks = now;
+    menu_last_prompt_ticks  = now;
 
     uint32_t motion_count   = 0U;
     uint32_t prev_pir_state = 0U;
 
     while (1) {
+        uint32_t now_ticks = timg0_get_time_ticks();
+
         /* Leer estado digital del PIR en GPIO0 */
         uint32_t pir_state = (REG32(GPIO_IN_REG) & PIR_MASK) ? 1U : 0U;
 
-        /* Detección de flanco ascendente: 0 -> 1 = nueva "apertura de puerta" */
+        /* Flanco ascendente: 0 -> 1 = nueva "apertura" */
         if ((pir_state == 1U) && (prev_pir_state == 0U)) {
             motion_count++;
-
-            /* Imprimir el contador: 1, 2, 3, ... cada uno en una línea */
-            uart_write_char('c');
-            uart_write_char('i');
-            uart_write_char('c');
-            uart_write_char('l');
-            uart_write_char('o');
-            uart_write_char('s');
-            uart_write_str(" ");
-            uart_write_char('r');
-            uart_write_char('e');
-            uart_write_char('a');
-            uart_write_char('l');
-            uart_write_char('i');
-            uart_write_char('z');
-            uart_write_char('a');
-            uart_write_char('d');
-            uart_write_char('o');
-            uart_write_char('s');
-            uart_write_char(':');
-            uart_write_uint32(motion_count);
-            uart_write_str("\r\n");
         }
 
         prev_pir_state = pir_state;
 
-        /* --- CONTROL DEL SERVO CON RAMPA, TEMPORIZADO POR TIMG0 --- */
+        /* --------- MENÚ: leer comando del usuario (no bloqueante) --------- */
         {
-            uint32_t now_ticks_ramp = timg0_get_time_ticks();
-            uint32_t delta_ramp     = now_ticks_ramp - servo_last_update_ticks; // unsigned: OK con rollover
+            char cmd;
+            if (uart_read_char_nonblocking(&cmd)) {
+                if ((cmd == 'y') || (cmd == 'Y')) {
+                    /* Mostrar el registro actual, usando solo chars */
+                    uart_write_char('c');
+                    uart_write_char('i');
+                    uart_write_char('c');
+                    uart_write_char('l');
+                    uart_write_char('o');
+                    uart_write_char('s');
+                    uart_write_char(' ');
 
-            if (delta_ramp >= SERVO_RAMP_INTERVAL_US) {
-                /* Solo actualizamos la rampa si pasó el intervalo deseado */
-                servo_update_with_ramp(pir_state);
-                servo_last_update_ticks = now_ticks_ramp;
+                    uart_write_char('r');
+                    uart_write_char('e');
+                    uart_write_char('a');
+                    uart_write_char('l');
+                    uart_write_char('i');
+                    uart_write_char('z');
+                    uart_write_char('a');
+                    uart_write_char('d');
+                    uart_write_char('o');
+                    uart_write_char('s');
+                    uart_write_char(':');
+                    uart_write_char(' ');
+
+                    uart_write_uint32(motion_count);
+
+                    uart_write_char('\r');
+                    uart_write_char('\n');
+                } else {
+                    /* Cualquier otra cosa: ignoramos */
+                }
             }
         }
 
-        /* No hay delay bloqueante: el loop corre libre.
-         * - El servo se mueve "a pedacitos" cada SERVO_RAMP_INTERVAL_US
-         * - El UART solo escribe cuando hay un nuevo flanco del PIR
-         */
+        /* --------- MENÚ: mostrar la pregunta cada 2 segundos --------- */
+        {
+            uint32_t delta_menu = now_ticks - menu_last_prompt_ticks;
+
+            if (delta_menu >= MENU_PROMPT_INTERVAL_US) {
+                /* "Consultar registro del sistema? (y/N)\r\n" en chars */
+                uart_write_char('C');
+                uart_write_char('o');
+                uart_write_char('n');
+                uart_write_char('s');
+                uart_write_char('u');
+                uart_write_char('l');
+                uart_write_char('t');
+                uart_write_char('a');
+                uart_write_char('r');
+                uart_write_char(' ');
+                uart_write_char('r');
+                uart_write_char('e');
+                uart_write_char('g');
+                uart_write_char('i');
+                uart_write_char('s');
+                uart_write_char('t');
+                uart_write_char('r');
+                uart_write_char('o');
+                uart_write_char(' ');
+                uart_write_char('d');
+                uart_write_char('e');
+                uart_write_char('l');
+                uart_write_char(' ');
+                uart_write_char('s');
+                uart_write_char('i');
+                uart_write_char('s');
+                uart_write_char('t');
+                uart_write_char('e');
+                uart_write_char('m');
+                uart_write_char('a');
+                uart_write_char('?');
+                uart_write_char(' ');
+                uart_write_char('(');
+                uart_write_char('y');
+                uart_write_char('/');
+                uart_write_char('N');
+                uart_write_char(')');
+                uart_write_char('\r');
+                uart_write_char('\n');
+
+                menu_last_prompt_ticks = now_ticks;
+            }
+        }
+
+        /* --- CONTROL DEL SERVO CON RAMPA, TEMPORIZADO POR TIMG0 --- */
+        {
+            uint32_t delta_ramp = now_ticks - servo_last_update_ticks;
+
+            if (delta_ramp >= SERVO_RAMP_INTERVAL_US) {
+                servo_update_with_ramp(pir_state);
+                servo_last_update_ticks = now_ticks;
+            }
+        }
     }
 }
